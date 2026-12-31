@@ -1,0 +1,4 @@
+/bili-watch/
+*.zip
+__pycache__/
+.DS_Store
