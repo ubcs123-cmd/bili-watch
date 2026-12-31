@@ -1,5 +1,8 @@
 """Public Bilibili video retrieval for the native video tool. Python stdlib only."""
 import argparse
+from contextlib import contextmanager
+import tempfile
+import stat
 import hashlib
 import json
 import os
@@ -61,19 +64,77 @@ def parse(value, page=None):
         raise Failure('INVALID_PAGE')
     return bvid, p or page or 1
 
-def location(token):
-    if not re.fullmatch('[0-9a-f]{32}',token):
-        raise Failure('INVALID_TOKEN')
-    return ROOT/('bili-watch-'+token)
+@contextmanager
+def locked_cache():
+    # One slot per OS user in this execution environment.
+    import fcntl
+    root = ROOT / f'bili-watch-cache-{os.getuid()}'
+    root.mkdir(mode=0o700, exist_ok=True)
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise Failure('UNSAFE_CACHE')
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield root
+    finally:
+        os.close(fd)
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open('rb') as stream:
+        for block in iter(lambda: stream.read(1024*1024), b''):
+            h.update(block)
+    return h.hexdigest()
+
+
+def read_slot(root):
+    try:
+        index = root / 'current.json'
+        if index.is_symlink():
+            raise Failure('UNSAFE_CACHE')
+        state = json.loads(index.read_text())
+        if isinstance(state, dict) and isinstance(state.get('token'), str) and re.fullmatch('[0-9a-f]{32}', state['token']):
+            return state
+    except (FileNotFoundError, ValueError):
+        pass
+    return {}
+
+
+def prune(root, keep=None):
+    # Remove only artifacts with our exact naming scheme, including abandoned stages.
+    for item in root.iterdir():
+        if re.fullmatch('[0-9a-f]{32}[.]mp4', item.name) and item.stem != keep:
+            item.unlink()
+        elif re.fullmatch('stage-[a-z0-9_]{8}', item.name) and not item.is_symlink():
+            shutil.rmtree(item)
+
 
 def clean(token):
-    folder=location(token)
-    if not folder.is_symlink() and folder.is_dir() and folder.stat().st_uid==os.getuid():
-        marker=folder/'.owner'
-        if not marker.is_symlink() and marker.is_file() and marker.read_text()==token:
-            shutil.rmtree(folder)
-            return {'cleaned':True}
-    raise Failure('NOT_OWNED')
+    with locked_cache() as root:
+        current = read_slot(root).get('token')
+        if token != 'current' and token != current:
+            raise Failure('NOT_OWNED')
+        prune(root)
+        (root / 'current.json').unlink(missing_ok=True)
+        return {'cleaned': True}
+
+
+def lookup(root, state, bvid, page):
+    if state.get('bvid') != bvid or state.get('page') != page:
+        return None
+    path = root / (state['token'] + '.mp4')
+    try:
+        info = path.lstat()
+        if (stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                and 12 <= info.st_size <= MAX and info.st_size == state.get('bytes')
+                and digest(path) == state.get('sha256')):
+            return dict(state, path=str(path), cached=True)
+    except FileNotFoundError:
+        pass
+    return None
+
 
 def download(folder, bvid, page, ffmpeg):
     pattern='<bvid>_<cid>_<pageNumber>'
@@ -129,15 +190,23 @@ def fetch(value,page):
     bvid,page=parse(value,page)
     if platform.system()!='Linux' or platform.machine()!='x86_64':
         raise Failure('NEED_LINUX_X64')
+    with locked_cache() as root:
+        state = read_slot(root)
+        hit = lookup(root, state, bvid, page)
+        if hit:
+            return finish(root, hit)
+        return replace_slot(root, bvid, page)
+
+
+def replace_slot(root, bvid, page):
     if not all(shutil.which(x) for x in ('ffmpeg','ffprobe')):
         raise Failure('MISSING_FFMPEG_OR_FFPROBE')
     if not os.access(BIN,os.X_OK) or hashlib.sha256(BIN.read_bytes()).hexdigest()!=SHA:
         raise Failure('INVALID_DOWNLOADER')
     token=secrets.token_hex(16)
-    folder=location(token)
-    folder.mkdir(mode=0o700)
-    try:
-        (folder/'.owner').write_text(token)
+    target = root / (token + '.mp4')
+    with tempfile.TemporaryDirectory(dir=root, prefix='stage-') as stage:
+        folder = Path(stage)
         download(folder,bvid,page,shutil.which('ffmpeg'))
         files=list(folder.glob('*.mp4'))
         if len(files)!=1:
@@ -147,17 +216,34 @@ def fetch(value,page):
         if not match:
             raise Failure('PAGE_MISMATCH')
         size,duration=validate(path)
-        return dict(path=str(path),token=token,bvid=bvid,page=page,cid=int(match[1]),
-                    duration=duration,bytes=size)
-    except BaseException:
-        shutil.rmtree(folder)
-        raise
+        state = dict(token=token, bvid=bvid, page=page, cid=int(match[1]),
+                     duration=duration, bytes=size, sha256=digest(path))
+        pending = folder / 'next.json'
+        pending.write_text(json.dumps(state))
+        os.replace(path, target)
+        try:
+            # Atomic commit. Until this succeeds, the old index and MP4 stay valid.
+            os.replace(pending, root / 'current.json')
+        except OSError:
+            target.unlink()
+            raise
+    result = dict(state, path=str(target), cached=False)
+    return finish(root, result)
+
+
+def finish(root, result):
+    try:
+        prune(root, result['token'])
+    except OSError:
+        result['warning'] = 'CLEANUP_INCOMPLETE'
+    return result
+
 
 if __name__=='__main__':
     parser=argparse.ArgumentParser()
     choice=parser.add_mutually_exclusive_group(required=True)
     choice.add_argument('video',nargs='?')
-    choice.add_argument('--clean')
+    choice.add_argument('--clean', nargs='?', const='current')
     parser.add_argument('--page',type=int)
     args=parser.parse_args()
     try:
