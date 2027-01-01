@@ -1,5 +1,7 @@
 """Public Bilibili video retrieval for the native video tool. Python stdlib only."""
 import argparse
+import errno
+import threading
 from contextlib import contextmanager
 import tempfile
 import stat
@@ -23,9 +25,22 @@ BIN = Path(__file__).resolve().parents[1] / 'bin' / 'BBDown-linux-x64'
 SHA = '16c9c99a780e3bc01c13eb1e1a9be23afb6146f4a3f03025998e9a22eb97a20f'
 MAX = 512_000_000
 BV = r'BV[A-Za-z0-9]{10}'
-ROOT = Path('/tmp')
+SCRATCH = Path('/workspace/scratch')
+TEMP = Path('/tmp')
+WORKSPACE_ENV = 'CODEX_FLORA_CCA_WORKSPACE_CWD'
+GIB = 1024 ** 3
+STOP = 3 * GIB // 2
+RESERVE = 64 * 1024 ** 2
+WARN = 3 * GIB
+SPACE_ERRORS = {errno.ENOSPC, errno.EDQUOT}
+HISTORY_HINT = ('请回到曾用 Bili Watch 看视频的历史会话，逐个在不再需要缓存的会话中发送'
+                '「清理视频缓存」。这只清理对应工作区，不会清理其他工作区。若仍不足，请检查其他云端文件。')
+
+
 class Failure(Exception):
-    pass
+    def __init__(self, code, **details):
+        super().__init__(code)
+        self.details = details
 
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, *args):
@@ -64,21 +79,96 @@ def parse(value, page=None):
         raise Failure('INVALID_PAGE')
     return bvid, p or page or 1
 
+def workspace():
+    # Only accept a single observed scratch root, never its parent or a project.
+    raw = os.environ.get(WORKSPACE_ENV)
+    cwd = Path.cwd()
+    candidate = Path(raw) if raw else cwd
+    if SCRATCH not in candidate.parents:
+        return None
+    parts = candidate.relative_to(SCRATCH).parts
+    if not parts or '..' in parts or (raw and len(parts) != 1):
+        return None
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}', parts[0]):
+        return None
+    base = SCRATCH / parts[0]
+    if SCRATCH in cwd.parents and cwd != base and base not in cwd.parents:
+        raise Failure('WORKSPACE_MISMATCH')
+    if base.resolve() != base:
+        raise Failure('UNSAFE_CACHE')
+    return base
+
+
+def private_dir(path, create):
+    if create:
+        try:
+            path.mkdir(mode=0o700, exist_ok=True)
+        except FileExistsError:
+            raise Failure('UNSAFE_CACHE')
+    info = path.lstat()
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_mode & 0o077):
+        raise Failure('UNSAFE_CACHE')
+    return path
+
+
+def cache_location(create, temp_id):
+    # Without a stable workspace identity, keep the temporary slot scoped to
+    # a random handle returned to this chat. Never reopen v0.1.2's shared slot.
+    if temp_id is not None:
+        if not re.fullmatch('[0-9a-f]{32}', temp_id):
+            raise Failure('INVALID_TEMP_ID')
+    else:
+        base = workspace()
+        if base:
+            try:
+                parent = private_dir(base / '.bili-watch', create)
+                root = private_dir(parent / 'cache', create)
+                if not create or os.access(root, os.W_OK):
+                    return root, {}
+            except OSError as e:
+                if not create or e.errno not in (errno.ENOENT, errno.EACCES, errno.EROFS):
+                    raise
+        if not create:
+            raise Failure('NO_WORKSPACE')
+        temp_id = secrets.token_hex(16)
+    try:
+        root = private_dir(TEMP / f'bili-watch-{os.getuid()}-{temp_id}', create)
+    except OSError as e:
+        if e.errno in SPACE_ERRORS:
+            raise no_space(temporary=True) from e
+        raise
+    return root, {'temporary': True, 'temp_id': temp_id}
+
+
 @contextmanager
-def locked_cache():
-    # One slot per OS user in this execution environment.
+def locked_cache(create=True, temp_id=None):
     import fcntl
-    root = ROOT / f'bili-watch-cache-{os.getuid()}'
-    root.mkdir(mode=0o700, exist_ok=True)
+    root, metadata = cache_location(create, temp_id)
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         info = os.fstat(fd)
         if info.st_uid != os.getuid() or info.st_mode & 0o077:
             raise Failure('UNSAFE_CACHE')
         fcntl.flock(fd, fcntl.LOCK_EX)
-        yield root
+        yield root, metadata
     finally:
         os.close(fd)
+
+
+def space_message(temporary):
+    if temporary:
+        return '当前使用临时磁盘。请检查临时空间，或在可写的云端工作区重试。'
+    return HISTORY_HINT
+
+
+def no_space(free=None, temporary=False):
+    if free is not None:
+        msg = '当前磁盘可用空间低于 1.5 GiB，已暂停新下载。'
+    else:
+        msg = '下载或写入时磁盘空间不足或配额受限，本次未完成。'
+    return Failure('INSUFFICIENT_SPACE', free_bytes=free, temporary=temporary,
+                   message=msg + space_message(temporary))
 
 
 def digest(path):
@@ -92,7 +182,8 @@ def digest(path):
 def read_slot(root):
     try:
         index = root / 'current.json'
-        if index.is_symlink():
+        info = index.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 16384:
             raise Failure('UNSAFE_CACHE')
         state = json.loads(index.read_text())
         if isinstance(state, dict) and isinstance(state.get('token'), str) and re.fullmatch('[0-9a-f]{32}', state['token']):
@@ -111,14 +202,19 @@ def prune(root, keep=None):
             shutil.rmtree(item)
 
 
-def clean(token):
-    with locked_cache() as root:
-        current = read_slot(root).get('token')
-        if token != 'current' and token != current:
+def clean(token, temp_id=None):
+    try:
+        with locked_cache(False, temp_id) as (root, metadata):
+            current = read_slot(root).get('token')
+            if token != 'current' and token != current:
+                raise Failure('NOT_OWNED')
+            prune(root)
+            (root / 'current.json').unlink(missing_ok=True)
+            return {'cleaned': True, **metadata}
+    except FileNotFoundError:
+        if token != 'current':
             raise Failure('NOT_OWNED')
-        prune(root)
-        (root / 'current.json').unlink(missing_ok=True)
-        return {'cleaned': True}
+        return {'cleaned': False, 'empty': True}
 
 
 def lookup(root, state, bvid, page):
@@ -136,6 +232,17 @@ def lookup(root, state, bvid, page):
     return None
 
 
+def monitor_output(stream, full):
+    # Drain both streams without saving URLs/logs, including split messages.
+    tail = b''
+    for block in iter(lambda: stream.read1(8192), b''):
+        data = tail + block.lower()
+        if any(marker in data for marker in (b'no space left', b'disk quota exceeded',
+                b'enospc', b'edquot', '磁盘空间不足'.encode())):
+            full.set()
+        tail = data[-48:]
+
+
 def download(folder, bvid, page, ffmpeg):
     pattern='<bvid>_<cid>_<pageNumber>'
     args=[str(BIN), bvid,'--get','av','--pages',str(page),'--mux','mpeg4',
@@ -146,10 +253,15 @@ def download(folder, bvid, page, ffmpeg):
          ('https_proxy','http_proxy','no_proxy','ssl_cert_file','ssl_cert_dir','lang','path')}
     env.update(HOME=str(folder),TMPDIR=str(folder),XDG_CONFIG_HOME=str(folder))
     proc=subprocess.Popen(args,cwd=folder,env=env,start_new_session=True,stdin=subprocess.DEVNULL,
-                          stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                          stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
+    full=threading.Event()
+    reader=threading.Thread(target=monitor_output,args=(proc.stdout,full),daemon=True)
+    reader.start()
     deadline=time.monotonic()+480
     try:
         while proc.poll() is None:
+            if full.is_set() or shutil.disk_usage(folder).free < RESERVE:
+                raise OSError(errno.ENOSPC, 'No space left')
             if time.monotonic()>deadline:
                 raise Failure('DOWNLOAD_TIMEOUT')
             try:
@@ -158,7 +270,12 @@ def download(folder, bvid, page, ffmpeg):
             except FileNotFoundError:
                 pass
             time.sleep(.4)
+        reader.join(timeout=1)
+        if full.is_set():
+            raise OSError(errno.ENOSPC, 'No space left')
         if proc.returncode:
+            if shutil.disk_usage(folder).free < RESERVE:
+                raise OSError(errno.ENOSPC, 'No space left')
             raise Failure('DOWNLOAD_FAILED')
     finally:
         if proc.poll() is None:
@@ -167,6 +284,9 @@ def download(folder, bvid, page, ffmpeg):
             except ProcessLookupError:
                 pass
             proc.wait()
+        reader.join(timeout=1)
+        if not reader.is_alive():
+            proc.stdout.close()
 
 def validate(path):
     if path.is_symlink() or not path.is_file() or path.stat().st_nlink!=1:
@@ -186,16 +306,38 @@ def validate(path):
         '-map','0:a:0','-f','null','-'],check=True,timeout=300,stderr=subprocess.DEVNULL)
     return size,duration
 
-def fetch(value,page):
+def fetch(value, page, temp_id=None):
     bvid,page=parse(value,page)
     if platform.system()!='Linux' or platform.machine()!='x86_64':
         raise Failure('NEED_LINUX_X64')
-    with locked_cache() as root:
-        state = read_slot(root)
-        hit = lookup(root, state, bvid, page)
-        if hit:
-            return finish(root, hit)
-        return replace_slot(root, bvid, page)
+    metadata = {}
+    try:
+        with locked_cache(temp_id=temp_id) as (root, metadata):
+            state = read_slot(root)
+            hit = lookup(root, state, bvid, page)
+            free = None
+            if hit:
+                result = finish(root, hit)
+            else:
+                free = shutil.disk_usage(root).free
+                if free < STOP:
+                    raise no_space(free, bool(metadata))
+                result = replace_slot(root, bvid, page)
+            result.update(metadata)
+            # Never turn a committed replacement into a failure on a stats error.
+            try:
+                free = shutil.disk_usage(root).free
+            except OSError:
+                pass
+            result['free_bytes'] = free
+            if free is not None and free < WARN:
+                result['space_warning'] = 'LOW_SPACE'
+                result['message'] = '当前磁盘可用空间低于 3 GiB。' + space_message(bool(metadata))
+            return result
+    except OSError as exc:
+        if exc.errno in SPACE_ERRORS:
+            raise no_space(temporary=bool(metadata) or temp_id is not None) from exc
+        raise
 
 
 def replace_slot(root, bvid, page):
@@ -205,8 +347,8 @@ def replace_slot(root, bvid, page):
         raise Failure('INVALID_DOWNLOADER')
     token=secrets.token_hex(16)
     target = root / (token + '.mp4')
-    with tempfile.TemporaryDirectory(dir=root, prefix='stage-') as stage:
-        folder = Path(stage)
+    folder = Path(tempfile.mkdtemp(dir=root, prefix='stage-'))
+    try:
         download(folder,bvid,page,shutil.which('ffmpeg'))
         files=list(folder.glob('*.mp4'))
         if len(files)!=1:
@@ -227,6 +369,11 @@ def replace_slot(root, bvid, page):
         except OSError:
             target.unlink()
             raise
+    except BaseException:
+        shutil.rmtree(folder, ignore_errors=True)
+        raise
+    # Once committed, finish() removes the stage and any superseded media.
+    # A cleanup failure is a warning, not a failed replacement.
     result = dict(state, path=str(target), cached=False)
     return finish(root, result)
 
@@ -245,12 +392,13 @@ if __name__=='__main__':
     choice.add_argument('video',nargs='?')
     choice.add_argument('--clean', nargs='?', const='current')
     parser.add_argument('--page',type=int)
+    parser.add_argument('--temp-id')
     args=parser.parse_args()
     try:
-        print(json.dumps(clean(args.clean) if args.clean is not None else fetch(args.video,args.page),ensure_ascii=False))
+        print(json.dumps(clean(args.clean,args.temp_id) if args.clean is not None else fetch(args.video,args.page,args.temp_id),ensure_ascii=False))
     except Exception as e:
         code=str(e) if isinstance(e,Failure) else type(e).__name__
         if isinstance(e,HTTPError): code='HTTP_'+str(e.code)
         if isinstance(e,subprocess.SubprocessError): code='DECODE_'+code
-        print(json.dumps({'error':code}))
+        print(json.dumps({'error':code, **getattr(e,'details',{})},ensure_ascii=False))
         sys.exit(1)
