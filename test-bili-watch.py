@@ -15,7 +15,8 @@ for x in [url+'?p=1&p=2',url+'?p=0','https://b23.tv/abc123',b+';echo',url+'?p=-1
     except w.Failure:continue
     raise AssertionError(x)
 from unittest.mock import patch
-with tempfile.TemporaryDirectory() as tmp:
+hint='CODEX_FLORA_CCA_WORKSPACE_CWD'
+with tempfile.TemporaryDirectory() as tmp, patch.object(Path,'cwd') as cwd, patch.dict(w.os.environ):
     base=Path(tmp).resolve()
     w.SCRATCH=base/'scratch'
     w.TEMP=base/'temp'
@@ -24,7 +25,7 @@ with tempfile.TemporaryDirectory() as tmp:
     B=w.SCRATCH/'B'
     A.mkdir(parents=True)
     B.mkdir()
-    w.os.environ[w.WORKSPACE_ENV]=str(A)
+    cwd.return_value=A
     from types import SimpleNamespace
     import errno
     def space(free): return SimpleNamespace(free=free)
@@ -86,15 +87,25 @@ with tempfile.TemporaryDirectory() as tmp:
     assert w.clean('current') and not list(old.parent.iterdir())
     assert not w.fetch(b,1)['cached']
     assert w.clean('current')
-    # A and B have the same UID but distinct workspaces. Reopen A after B.
+    # Two chats see the same stale hint X. After a restart, both see A.
+    X=w.SCRATCH/'X'
+    X.mkdir()
+    w.os.environ[hint]=str(X)
     av=Path(w.fetch(b,1)['path'])
-    w.os.environ[w.WORKSPACE_ENV]=str(B)
+    cwd.return_value=B
     bv=Path(w.fetch(b,2)['path'])
     assert av.is_file() and bv.parent==B/'.bili-watch/cache'
+    assert av.parent==A/'.bili-watch/cache' and not list(X.iterdir())
+    count=len(calls)
+    w.os.environ[hint]=str(A)
+    for current,part,video in [(A,1,av),(B,2,bv)]:
+        cwd.return_value=current
+        hit=w.fetch(b,part)
+        assert hit['cached'] and Path(hit['path'])==video and len(calls)==count
     (bv.parent/'unrelated.txt').write_text('keep')
     assert w.clean('current')['cleaned'] and av.is_file() and not bv.exists()
     assert (bv.parent/'unrelated.txt').is_file()
-    w.os.environ[w.WORKSPACE_ENV]=str(A)
+    cwd.return_value=A
     assert w.fetch(b,1)['cached']
     with patch.object(w.shutil,'disk_usage',return_value=space(w.STOP-1)):
         count=len(calls)
@@ -131,16 +142,17 @@ with tempfile.TemporaryDirectory() as tmp:
     with patch.object(w.shutil,'disk_usage',side_effect=AssertionError):
         assert w.clean('current')['cleaned']
 
-    # No workspace hint: accept current scratch directory, never its siblings.
-    del w.os.environ[w.WORKSPACE_ENV]
-    with patch.object(Path,'cwd',return_value=A/'nested'):
-        assert w.workspace()==A
-        w.os.environ[w.WORKSPACE_ENV]=str(B)
-        expect('WORKSPACE_MISMATCH',w.fetch,b,1)
-    for raw in [str(w.SCRATCH),str(A/'..'/'B'),str(base),str(A/'nested')]:
-        w.os.environ[w.WORKSPACE_ENV]=raw
+    # A nested task uses the same scratch root. Never follow a hint outside it.
+    del w.os.environ[hint]
+    cwd.return_value=A/'nested'
+    assert w.workspace()==A
+    w.os.environ[hint]=str(B)
+    assert w.workspace()==A
+    for invalid in [w.SCRATCH,A/'..'/'B',base,w.SCRATCH/'.invalid']:
+        cwd.return_value=invalid
         assert w.workspace() is None
-    w.os.environ[w.WORKSPACE_ENV]=str(A)
+        expect('NO_WORKSPACE',w.clean,'current')
+    cwd.return_value=A
     with patch.object(w.os,'access',side_effect=lambda p,mode: mode!=w.os.W_OK):
         temp=w.fetch(b,1)
         assert temp['temporary']
@@ -148,7 +160,7 @@ with tempfile.TemporaryDirectory() as tmp:
     legacy.mkdir()
     keep=legacy/('a'*32+'.mp4')
     keep.write_bytes(b'old')
-    w.os.environ[w.WORKSPACE_ENV]=str(base)
+    cwd.return_value=base
     other=w.fetch(b,2)
     assert temp['temp_id']!=other['temp_id']
     assert w.fetch(b,1,temp['temp_id'])['cached']
@@ -157,7 +169,7 @@ with tempfile.TemporaryDirectory() as tmp:
     w.clean('current',temp['temp_id'])
     assert not Path(temp['path']).exists() and Path(other['path']).exists() and keep.exists()
     w.clean('current',other['temp_id'])
-    w.os.environ[w.WORKSPACE_ENV]=str(A)
+    cwd.return_value=A
     av.parent.rmdir()
     av.parent.symlink_to(bv.parent)
     expect('UNSAFE_CACHE',w.clean,'current')
@@ -176,9 +188,16 @@ with tempfile.TemporaryDirectory() as tmp:
         try:real_download(base,b,1,'ffmpeg')
         except OSError as exc:assert exc.errno==errno.ENOSPC
         else:raise AssertionError
-with zipfile.ZipFile('bili-watch-0.1.3.zip') as z:
+with zipfile.ZipFile('bili-watch-0.1.4.zip') as z:
     assert not z.testzip()
-    assert w.json.loads(z.read('plugin.json'))['version']=='0.1.3'
+    manifest=w.json.loads(z.read('plugin.json'))
+    assert manifest['version']=='0.1.4'
+    ui=manifest['extensions']['com.openai']['interface']
+    assert ui['logo']==ui['composerIcon']=='./assets/icon.png'
+    icon=z.read('assets/icon.png')
+    assert icon==Path('assets/icon.png').read_bytes() and len(icon)<=5*1024**2
+    assert icon.startswith(b'\x89PNG\r\n\x1a\n')
+    assert 48<=int.from_bytes(icon[16:20],'big')<=4096 and icon[16:20]==icon[20:24]
     for src,dest in [('SKILL.md','SKILL.md'),('watch.py','scripts/watch.py')]:
         assert z.read('skills/bili-watch/'+dest)==Path(src).read_bytes()
     p='skills/bili-watch/bin/BBDown-linux-x64'

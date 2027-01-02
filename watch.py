@@ -27,7 +27,6 @@ MAX = 512_000_000
 BV = r'BV[A-Za-z0-9]{10}'
 SCRATCH = Path('/workspace/scratch')
 TEMP = Path('/tmp')
-WORKSPACE_ENV = 'CODEX_FLORA_CCA_WORKSPACE_CWD'
 GIB = 1024 ** 3
 STOP = 3 * GIB // 2
 RESERVE = 64 * 1024 ** 2
@@ -80,20 +79,20 @@ def parse(value, page=None):
     return bvid, p or page or 1
 
 def workspace():
-    # Only accept a single observed scratch root, never its parent or a project.
-    raw = os.environ.get(WORKSPACE_ENV)
-    cwd = Path.cwd()
-    candidate = Path(raw) if raw else cwd
-    if SCRATCH not in candidate.parents:
+    # A shared executor may expose another chat's workspace hint.
+    # Anchor only to the physical cwd, including tasks in a scratch subdirectory.
+    try:
+        cwd = Path.cwd()
+    except (FileNotFoundError, PermissionError):
         return None
-    parts = candidate.relative_to(SCRATCH).parts
-    if not parts or '..' in parts or (raw and len(parts) != 1):
+    if SCRATCH not in cwd.parents:
+        return None
+    parts = cwd.relative_to(SCRATCH).parts
+    if not parts or '..' in parts:
         return None
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]{0,127}', parts[0]):
         return None
     base = SCRATCH / parts[0]
-    if SCRATCH in cwd.parents and cwd != base and base not in cwd.parents:
-        raise Failure('WORKSPACE_MISMATCH')
     if base.resolve() != base:
         raise Failure('UNSAFE_CACHE')
     return base

@@ -20,9 +20,10 @@ if hashlib.sha256(data).hexdigest() != expected:
 binary.parent.mkdir(parents=True, exist_ok=True)
 binary.write_bytes(data)
 binary.chmod(0o755)
-files = {'plugin.json': root/'plugin.json', 'watch.py': skill/'scripts/watch.py',
+files = {'assets/icon.png': root/'assets/icon.png',
+         'plugin.json': root/'plugin.json', 'watch.py': skill/'scripts/watch.py',
          'SKILL.md': skill/'SKILL.md', 'LICENSE-BBDownNext': skill/'bin/LICENSE'}
-with zipfile.ZipFile('bili-watch-0.1.3.zip', 'w', zipfile.ZIP_DEFLATED) as archive:
+with zipfile.ZipFile('bili-watch-0.1.4.zip', 'w', zipfile.ZIP_DEFLATED) as archive:
     for source, target in files.items():
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(source, target)

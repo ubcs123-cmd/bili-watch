@@ -1,6 +1,6 @@
 # Bili Watch · 在 ChatGPT 里看 B 站
 
-[English](README.en.md) · [下载安装包 v0.1.3](https://github.com/ubcs123-cmd/bili-watch/releases/download/v0.1.3/bili-watch-0.1.3.zip)
+[English](README.en.md) · [下载安装包 v0.1.4](https://github.com/ubcs123-cmd/bili-watch/releases/download/v0.1.4/bili-watch-0.1.4.zip)
 
 **发一条 B 站公开视频链接，让 Astra 在当前对话里看画面、听同期声音，再和你讨论。** 可以只发链接，也可以指定分 P、时间段，或追问某个镜头。
 
@@ -26,7 +26,7 @@
 
 ## 安装和使用
 
-1. 在 [Releases](https://github.com/ubcs123-cmd/bili-watch/releases/latest) 的 Assets 下载 **bili-watch-0.1.3.zip**。GitHub 自动生成的 Source code 压缩包不能直接安装。
+1. 在 [Releases](https://github.com/ubcs123-cmd/bili-watch/releases/latest) 的 Assets 下载 **bili-watch-0.1.4.zip**。GitHub 自动生成的 Source code 压缩包不能直接安装。
 2. 在 ChatGPT 网页端打开[插件](https://chatgpt.com/plugins)，选择添加插件、上传插件压缩包，按提示创建并连接。请先确认账号允许上传个人插件。
 3. 按上表选择会话，粘贴 HTTPS 视频链接、b23.tv 短链或 BV 号。默认 P1，链接可保留 `?p=2`。首次使用建议用完整链接。
 
@@ -36,7 +36,14 @@
 
 在原插件的编辑页面选择「更多操作 → 上传新版本」，上传上面的 ZIP。升级后若旧对话刚开始思考就报错，可在网页端新建 Astra 对话再试。测试中这样恢复了正常调用，报错原因尚未确认。
 
-## 0.1.3 · 工作区缓存和空间保护
+## 0.1.4 · 修复工作区错位
+
+部分云端会话的环境变量指向其他工作区，导致 v0.1.3 在下载前报错 `WORKSPACE_MISMATCH`。新版只根据脚本的实际运行目录识别当前 scratch 工作区，忽略该环境变量。原工作区的有效缓存仍可复用，无需迁移。
+
+- 已在 ChatGPT 网页端用 v0.1.4 完成视频阅览。双工作区错位、旧缓存复用和独立清理已通过离线模拟。云端重建后能否命中缓存仍取决于文件是否保留并通过校验。
+- 安装包新增白发龙娘图标，用于插件列表和对话输入框。
+
+## 工作区缓存和空间保护
 
 在同一对话中追问时，插件先复用原生媒体引用。若引用失效，脚本会核对 BV、分 P、文件大小和 SHA-256。有效的原片可直接使用，即使磁盘余量已低于新下载门槛。
 

@@ -1,6 +1,6 @@
 # Bili Watch for ChatGPT
 
-[中文](README.md) · [Download v0.1.3](https://github.com/ubcs123-cmd/bili-watch/releases/download/v0.1.3/bili-watch-0.1.3.zip)
+[中文](README.md) · [Download v0.1.4](https://github.com/ubcs123-cmd/bili-watch/releases/download/v0.1.4/bili-watch-0.1.4.zip)
 
 Paste a public Bilibili link and discuss the video with Astra in the same chat. Ask what was on screen, what someone said or how the audio matched a scene. The plugin retrieves and muxes the selected part in ChatGPT's cloud environment. The native video tool receives the full MP4 and samples frames and sound as needed. Follow-ups reuse the video reference while it remains valid.
 
@@ -8,7 +8,7 @@ No personal server, manual video upload, third-party model API, cloud drive or B
 
 ## Install and choose a chat
 
-Download **bili-watch-0.1.3.zip** from [Release assets](https://github.com/ubcs123-cmd/bili-watch/releases/latest). GitHub's automatic source archives are for developers. In [ChatGPT Plugins](https://chatgpt.com/plugins) on the web, add a plugin, upload the ZIP, create and connect it. Your account must permit personal plugins.
+Download **bili-watch-0.1.4.zip** from [Release assets](https://github.com/ubcs123-cmd/bili-watch/releases/latest). GitHub's automatic source archives are for developers. In [ChatGPT Plugins](https://chatgpt.com/plugins) on the web, add a plugin, upload the ZIP, create and connect it. Your account must permit personal plugins.
 
 - **Web and iPhone** worked with a new Astra conversation.
 - **Mac desktop** worked after starting in Instant, sending a message and switching to Astra in that chat. Starting directly in Astra ran locally on macOS in testing, which the Linux binary cannot support.
@@ -22,7 +22,14 @@ Send a video URL or BV ID. Try asking “At 01:02, what is on screen and what is
 
 Open the existing plugin editor and choose More → Upload new version. Select the install ZIP above. If an older chat errors as soon as thinking starts, try a new Astra chat on the web. This worked in testing. The cause of the error is unconfirmed.
 
-## 0.1.3 · Workspace cache and disk space
+## 0.1.4 · Fix for mismatched workspaces
+
+In some cloud chats, a stale environment variable pointed to a different workspace and v0.1.3 stopped with `WORKSPACE_MISMATCH` before downloading. Bili Watch now identifies the scratch workspace from the actual working directory alone. Existing valid caches in that workspace need no migration.
+
+- Video viewing was verified with v0.1.4 on ChatGPT web. Offline tests covered conflicting workspace hints, existing cache reuse and isolated cleanup. Reuse after a cloud rebuild depends on the file surviving and passing validation.
+- The package includes a new white-haired dragon mascot icon for the plugin list and chat composer.
+
+## Workspace cache and disk space
 
 When the native reference expires, Bili Watch checks the BV, part, size and SHA-256 of the retained MP4 before downloading again. A valid hit works even below the download threshold.
 
